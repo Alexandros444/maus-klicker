@@ -18,8 +18,10 @@ Globale Tastenkürzel (funktionieren auch, wenn ein anderes Programm aktiv ist):
     Esc  Abspielen / Aufnahme stoppen
 """
 
+import base64
 import collections
 import ctypes
+import hashlib
 import json
 import os
 import queue
@@ -41,6 +43,11 @@ except Exception:
         pass
 
 from pynput import keyboard, mouse  # noqa: E402  (must come after DPI setup)
+
+try:
+    from cryptography.fernet import Fernet, InvalidToken
+except ImportError:      # only needed for password steps
+    Fernet = InvalidToken = None
 
 # As a PyInstaller exe, __file__ points into a temporary folder that is deleted
 # on exit, so keep sequence.json next to the exe instead.
@@ -191,7 +198,7 @@ def estimate_duration(events, settings):
         if ev["type"] == "click":
             total += settings["move_duration"]
         elif ev["type"] == "text":
-            total += len(ev["text"]) * settings["type_delay"]
+            total += len(ev["text"] or "x" * 8) * settings["type_delay"]
     return total
 
 
@@ -210,6 +217,8 @@ def action_text(ev):
     if ev["type"] == "click":
         return click_action(ev["button"], ev["clicks"])
     if ev["type"] == "text":
+        if ev["password"]:
+            return "🔒 gesperrt" if ev["text"] is None else "•••••••• (Passwort)"
         return f"„{ev['text']}“"
     return format_keys(ev["keys"])
 
@@ -442,6 +451,57 @@ def describe_program(program):
 
 
 # --------------------------------------------------------------------------- #
+# Encryption of password steps
+# --------------------------------------------------------------------------- #
+class Vault:
+    """Encrypts the text of password steps.
+
+    The key is derived from the user's encryption password with PBKDF2-SHA256
+    and a random salt; texts are encrypted with Fernet (AES-128-CBC + HMAC).
+    The JSON only gets the salt, the iteration count and an encrypted check
+    value, never the password, the key or a plaintext password step.
+    """
+    KDF = "pbkdf2_sha256"
+    ITERATIONS = 600_000
+    CHECK = "maus-klicker"
+
+    def __init__(self, password, salt=None, iterations=ITERATIONS):
+        if Fernet is None:
+            raise RuntimeError("Für Passwort-Schritte wird das Paket 'cryptography' benötigt:\n"
+                               "pip install cryptography")
+        self.salt = salt or os.urandom(16)
+        self.iterations = iterations
+        key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), self.salt, iterations, dklen=32)
+        self._fernet = Fernet(base64.urlsafe_b64encode(key))
+        self._check = self.encrypt(self.CHECK)
+
+    @classmethod
+    def unlock(cls, password, header):
+        """Vault for an existing file. Raises ValueError for a wrong password."""
+        if header.get("kdf") != cls.KDF:
+            raise ValueError(f"Unbekanntes Verschlüsselungsverfahren: {header.get('kdf')}")
+        vault = cls(password, base64.b64decode(header["salt"]), int(header["iterations"]))
+        try:
+            ok = vault.decrypt(header["check"]) == cls.CHECK
+        except InvalidToken:
+            ok = False
+        if not ok:
+            raise ValueError("Falsches Passwort.")
+        vault._check = header["check"]   # keep the file stable between saves
+        return vault
+
+    def header(self):
+        return {"kdf": self.KDF, "iterations": self.iterations,
+                "salt": base64.b64encode(self.salt).decode("ascii"), "check": self._check}
+
+    def encrypt(self, text):
+        return self._fernet.encrypt(text.encode("utf-8")).decode("ascii")
+
+    def decrypt(self, token):
+        return self._fernet.decrypt(token.encode("ascii")).decode("utf-8")
+
+
+# --------------------------------------------------------------------------- #
 # Data helpers
 # --------------------------------------------------------------------------- #
 def make_event(**values):
@@ -454,6 +514,9 @@ def make_event(**values):
         "button": "left",
         "clicks": 1,
         "text": "",           # text steps: typed character by character
+                              # (None = password step that is still locked)
+        "password": False,    # text steps: store the text encrypted
+        "text_enc": None,     # encrypted text of a password step (as in the JSON)
         "keys": "",           # key steps: e.g. "ctrl+s"
         "delay": DEFAULT_SETTINGS["default_delay"],
         "enabled": True,
@@ -466,8 +529,10 @@ def make_event(**values):
 
 def coerce_field(name, value):
     """Convert a value (often a string typed by the user) to the field's type."""
-    if name in ("label", "text"):
+    if name == "label":
         return str(value)
+    if name in ("text", "text_enc"):
+        return None if value is None else str(value)
     if name == "type":
         if value not in STEP_TYPES:
             raise ValueError(f"Unbekannter Schritt-Typ: {value}")
@@ -486,17 +551,25 @@ def coerce_field(name, value):
         if value not in BUTTONS:
             raise ValueError(f"Maustaste muss eine von {', '.join(BUTTON_LABELS.values())} sein")
         return value
-    if name in ("enabled", "relative"):
+    if name in ("enabled", "relative", "password"):
         if isinstance(value, str):
             return value.strip().lower() in ("1", "true", "yes", "on", "✓")
         return bool(value)
     raise KeyError(name)
 
 
+def is_password(ev):
+    return ev["type"] == "text" and ev["password"]
+
+
 def compact_event(ev):
-    """Only the fields that matter for the step's type, for a readable JSON."""
+    """Only the fields that matter for the step's type, for a readable JSON.
+    Password steps only ever get their encrypted text."""
     out = {"label": ev["label"], "type": ev["type"]}
-    out.update({k: ev[k] for k in STEP_FIELDS[ev["type"]]})
+    if is_password(ev):
+        out.update(password=True, text_enc=ev["text_enc"])
+    else:
+        out.update({k: ev[k] for k in STEP_FIELDS[ev["type"]]})
     out.update(delay=ev["delay"], enabled=ev["enabled"])
     return out
 
@@ -510,16 +583,81 @@ def load_sequence(path):
     if program:
         program = {k: str(program.get(k, "")) for k in ("process", "title", "class")}
     events = [make_event(**ev) for ev in data.get("events", [])]
-    return settings, program, events
+    for ev in events:
+        if is_password(ev):
+            ev["text"] = None          # filled in when the file is unlocked
+    return settings, program, events, data.get("encryption") or None
 
 
-def save_sequence(path, settings, program, events):
-    data = {"version": FILE_VERSION, "settings": settings, "program": program,
-            "events": [compact_event(ev) for ev in events]}
+def save_sequence(path, settings, program, events, encryption=None):
+    data = {"version": FILE_VERSION, "settings": settings, "program": program}
+    if encryption:
+        data["encryption"] = encryption
+    data["events"] = [compact_event(ev) for ev in events]
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2, ensure_ascii=False)
     os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------------- #
+# Dialogs
+# --------------------------------------------------------------------------- #
+class PasswordDialog(tk.Toplevel):
+    """Asks for the encryption password (twice when a new one is set)."""
+
+    def __init__(self, parent, title, message, confirm=False):
+        super().__init__(parent)
+        self.title(title)
+        if parent.winfo_viewable():
+            self.transient(parent)
+        self.resizable(False, False)
+        self.result = None
+        self._confirm = confirm
+
+        body = ttk.Frame(self, padding=12)
+        body.grid(sticky="nsew")
+        ttk.Label(body, text=message, justify="left", wraplength=380).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        self.v_pw = tk.StringVar()
+        self.v_pw2 = tk.StringVar()
+        ttk.Label(body, text="Passwort").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
+        entry = ttk.Entry(body, textvariable=self.v_pw, show="•", width=32)
+        entry.grid(row=1, column=1, sticky="ew", pady=3)
+        if confirm:
+            ttk.Label(body, text="Wiederholen").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
+            ttk.Entry(body, textvariable=self.v_pw2, show="•", width=32).grid(row=2, column=1, sticky="ew", pady=3)
+        self.error = ttk.Label(body, text="", foreground="#c62828")
+        self.error.grid(row=3, column=0, columnspan=2, sticky="w")
+        buttons = ttk.Frame(body)
+        buttons.grid(row=4, column=0, columnspan=2, sticky="e", pady=(8, 0))
+        ttk.Button(buttons, text="OK", command=self._ok).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Abbrechen", command=self.destroy).pack(side="left")
+        self.bind("<Return>", lambda e: self._ok())
+        self.bind("<Escape>", lambda e: self.destroy())
+
+        self.update_idletasks()
+        if parent.winfo_viewable():
+            self.geometry(f"+{parent.winfo_rootx() + 80}+{parent.winfo_rooty() + 80}")
+        self.lift()
+        self.focus_force()
+        entry.focus_set()
+        self.grab_set()
+        self.wait_window(self)
+
+    def _ok(self):
+        pw = self.v_pw.get()
+        if not pw:
+            self.error.config(text="Bitte ein Passwort eingeben.")
+            return
+        if self._confirm and pw != self.v_pw2.get():
+            self.error.config(text="Die Passwörter stimmen nicht überein.")
+            return
+        self.result = pw
+        self.destroy()
+
+    def show_error(self, text):
+        self.error.config(text=text)
 
 
 # --------------------------------------------------------------------------- #
@@ -547,7 +685,8 @@ class EventDialog(tk.Toplevel):
             "relative": tk.BooleanVar(value=event["relative"]),
             "button": tk.StringVar(value=BUTTON_LABELS[event["button"]]),
             "clicks": tk.StringVar(value=str(event["clicks"])),
-            "text": tk.StringVar(value=event["text"]),
+            "text": tk.StringVar(value=event["text"] or ""),
+            "password": tk.BooleanVar(value=event["password"]),
             "keys": tk.StringVar(value=format_keys(event["keys"])),
             "delay": tk.StringVar(value=str(event["delay"])),
             "enabled": tk.BooleanVar(value=event["enabled"]),
@@ -602,6 +741,18 @@ class EventDialog(tk.Toplevel):
         row(text, 0, "Text", self.text_entry)
         ttk.Label(text, text="Wird Zeichen für Zeichen in das aktive Fenster getippt.",
                   foreground="#666").grid(row=1, column=1, sticky="w")
+        pw_row = ttk.Frame(text)
+        pw_row.grid(row=2, column=1, sticky="w", pady=(4, 0))
+        ttk.Checkbutton(pw_row, text="Ist Passwort (verschlüsselt speichern)",
+                        variable=self.vars["password"], command=self._update_password).pack(side="left")
+        self.v_show_pw = tk.BooleanVar(value=False)
+        self.show_pw_check = ttk.Checkbutton(pw_row, text="Anzeigen", variable=self.v_show_pw,
+                                             command=self._update_password)
+        self.show_pw_check.pack(side="left", padx=(10, 0))
+        if is_password(event) and event["text"] is None:
+            ttk.Label(text, text="Gesperrt: Feld leer lassen, um das gespeicherte Passwort zu behalten.",
+                      foreground="#c62828").grid(row=3, column=1, sticky="w")
+        self._update_password()
 
         # Key combination
         key = self.frames["key"]
@@ -638,6 +789,11 @@ class EventDialog(tk.Toplevel):
         self.geometry(f"+{parent.winfo_rootx() + 60}+{parent.winfo_rooty() + 60}")
         self.grab_set()
         self.wait_window(self)
+
+    def _update_password(self):
+        password = self.vars["password"].get()
+        self.text_entry.config(show="•" if password and not self.v_show_pw.get() else "")
+        self.show_pw_check.state(["!disabled"] if password else ["disabled"])
 
     def _show_type(self, focus=True):
         current = self.vars["type"].get()
@@ -712,10 +868,25 @@ class EventDialog(tk.Toplevel):
             if other != step_type:
                 for field in fields:
                     values[field] = self.event[field]
+        values["text_enc"] = self.event["text_enc"]
+        if step_type != "text":
+            values["password"] = self.event["password"]
+        elif values["password"]:
+            # A locked step whose field was left empty keeps its stored text.
+            keep = values["text"] == "" and self.event["text"] is None and self.event["text_enc"]
+            if keep:
+                values["text"] = None
+            else:
+                if not self.app.ensure_vault(parent=self):
+                    return
+                if values["text"] != self.event["text"] or not self.event["password"]:
+                    values["text_enc"] = None      # encrypted again when saved
+        else:
+            values["text_enc"] = None
         try:
             if step_type == "key" and not values["keys"].strip():
                 raise ValueError("Bitte mindestens eine Taste angeben.")
-            if step_type == "text" and not values["text"]:
+            if step_type == "text" and values["text"] == "":
                 raise ValueError("Bitte einen Text angeben.")
             self.result = make_event(**values)
         except (ValueError, KeyError) as exc:
@@ -743,6 +914,8 @@ class ClickerApp:
         self.path = path
         self.events = []
         self.program = None             # {"process", "title", "class"} or None
+        self.vault = None               # key for password steps (RAM only)
+        self.encryption = None          # "encryption" header of the file (salt, check value)
         self._hwnd = None               # cached window handle of the program
         self.queue = queue.Queue()      # messages from listener / player threads
 
@@ -802,6 +975,8 @@ class ClickerApp:
         ttk.Button(filebar, text="Neu...", command=self.new_file).pack(side="left")
         ttk.Button(filebar, text="Öffnen...", command=self.open_file).pack(side="left", padx=4)
         ttk.Button(filebar, text="Speichern unter...", command=self.save_as).pack(side="left")
+        self.crypto_btn = ttk.Button(filebar, text="🔑 Verschlüsselung...", command=self.crypto_button)
+        self.crypto_btn.pack(side="left", padx=4)
         self.file_var = tk.StringVar()
         ttk.Label(filebar, textvariable=self.file_var, foreground="#555").pack(side="left", padx=10)
 
@@ -1018,30 +1193,147 @@ class ClickerApp:
 
     def _load(self, path, create_if_missing=False):
         if not os.path.exists(path) and create_if_missing:
-            settings, program, events = dict(DEFAULT_SETTINGS), None, []
+            settings, program, events, encryption = dict(DEFAULT_SETTINGS), None, [], None
         else:
             try:
-                settings, program, events = load_sequence(path)
+                settings, program, events, encryption = load_sequence(path)
             except (OSError, ValueError, TypeError, AttributeError) as exc:
                 messagebox.showerror("Datei konnte nicht geöffnet werden", f"{path}\n\n{exc}")
                 return False
         self.path = path
         self.events = events
+        self.vault = None
+        self.encryption = encryption
         self._set_program(program, None)
         self._apply_settings(settings)
         self._refresh()
-        self._save()
         self.file_var.set(f"Datei: {path}  (automatisch gespeichert)")
         self.set_status(f"{len(events)} Schritte geladen.")
+        if encryption and any(is_password(ev) for ev in events):
+            # Ask once now; the decrypted passwords then only live in RAM.
+            self.root.update()
+            self.unlock()
+        self._update_crypto_ui()
+        self._save()
         return True
 
     def _save(self):
         if self._loading:
             return
+        # Password steps are only ever written encrypted. Without a key (should
+        # not happen: the key is asked for when a step becomes a password),
+        # the text is left out of the file and stays in RAM only.
+        for ev in self.events:
+            if is_password(ev) and ev["text_enc"] is None and ev["text"] is not None and self.vault:
+                ev["text_enc"] = self.vault.encrypt(ev["text"])
+        encryption = self.vault.header() if self.vault else self.encryption
         try:
-            save_sequence(self.path, self.get_settings(), self.program, self.events)
+            save_sequence(self.path, self.get_settings(), self.program, self.events, encryption)
         except OSError as exc:
             self.set_status(f"Speichern fehlgeschlagen: {exc}")
+
+    # ---------------------------------------------------------- encryption --
+    @property
+    def locked(self):
+        return any(is_password(ev) and ev["text"] is None for ev in self.events)
+
+    def unlock(self, parent=None):
+        """Ask for the encryption password of the file and decrypt the
+        password steps into RAM. Returns True when unlocked."""
+        if not self.encryption:
+            return True
+        if Fernet is None:
+            messagebox.showerror("Paket fehlt", "Für Passwort-Schritte wird das Paket "
+                                 "'cryptography' benötigt:\n\npip install cryptography",
+                                 parent=parent or self.root)
+            return False
+        error = ""
+        while True:
+            dlg = PasswordDialog(parent or self.root, "Ablauf entsperren",
+                                 f"{error}Dieser Ablauf enthält verschlüsselte Passwort-Schritte.\n"
+                                 "Bitte das Verschlüsselungspasswort eingeben.\n\n"
+                                 "Abbrechen: Der Ablauf bleibt gesperrt, Passwort-Schritte "
+                                 "können dann nicht abgespielt werden.")
+            if dlg.result is None:
+                self.set_status("Ablauf ist gesperrt - Passwort-Schritte können nicht abgespielt werden.")
+                self._update_crypto_ui()
+                return False
+            try:
+                vault = Vault.unlock(dlg.result, self.encryption)
+            except (ValueError, KeyError, TypeError) as exc:
+                error = f"{exc}\n\n"
+                continue
+            break
+        failed = 0
+        for ev in self.events:
+            if is_password(ev) and ev["text_enc"]:
+                try:
+                    ev["text"] = vault.decrypt(ev["text_enc"])
+                except InvalidToken:
+                    failed += 1
+        self.vault = vault
+        self._refresh(select=self.selected_indices())
+        self._update_crypto_ui()
+        self.set_status("Ablauf entsperrt." + (f" {failed} Schritt(e) ließen sich nicht entschlüsseln."
+                                               if failed else ""))
+        return True
+
+    def ensure_vault(self, parent=None):
+        """Key for encrypting password steps: unlock the file, or ask for a
+        new encryption password if the file has none yet."""
+        if self.vault:
+            return True
+        if self.encryption:
+            return self.unlock(parent)
+        return self._new_vault(parent, "Verschlüsselungspasswort festlegen",
+                               "Dieser Ablauf enthält jetzt ein Passwort. Es wird verschlüsselt "
+                               "gespeichert.\nBitte ein Verschlüsselungspasswort festlegen. Du "
+                               "brauchst es bei jedem Start, um den Ablauf zu entsperren.")
+
+    def _new_vault(self, parent, title, message):
+        try:
+            if Fernet is None:
+                raise RuntimeError("Für Passwort-Schritte wird das Paket 'cryptography' "
+                                   "benötigt:\n\npip install cryptography")
+            dlg = PasswordDialog(parent or self.root, title, message, confirm=True)
+            if dlg.result is None:
+                return False
+            self.vault = Vault(dlg.result)
+        except RuntimeError as exc:
+            messagebox.showerror("Verschlüsselung", str(exc), parent=parent or self.root)
+            return False
+        self.encryption = self.vault.header()
+        self._update_crypto_ui()
+        return True
+
+    def crypto_button(self):
+        if self.locked:
+            self.unlock()
+            return
+        if not self.vault:
+            if not any(is_password(ev) for ev in self.events):
+                messagebox.showinfo("Verschlüsselung",
+                                    "Dieser Ablauf hat keine Passwort-Schritte.\n\nEinen Text-Schritt "
+                                    "im Bearbeiten-Dialog als \"Ist Passwort\" markieren, dann wird "
+                                    "nach einem Verschlüsselungspasswort gefragt.")
+                return
+            self.ensure_vault()
+        elif self._new_vault(None, "Verschlüsselungspasswort ändern",
+                             "Neues Verschlüsselungspasswort für diesen Ablauf. Alle "
+                             "Passwort-Schritte werden neu verschlüsselt."):
+            for ev in self.events:
+                if is_password(ev):
+                    ev["text_enc"] = None
+            self.set_status("Verschlüsselungspasswort geändert.")
+        self._save()
+
+    def _update_crypto_ui(self):
+        if self.locked:
+            self.crypto_btn.config(text="🔒 Entsperren...")
+        elif self.vault:
+            self.crypto_btn.config(text="🔑 Passwort ändern...")
+        else:
+            self.crypto_btn.config(text="🔑 Verschlüsselung...")
 
     def new_file(self):
         path = filedialog.asksaveasfilename(title="Neuer Ablauf", defaultextension=".json",
@@ -1049,6 +1341,9 @@ class ClickerApp:
         if path:
             self.events = []
             self.path = path
+            self.vault = None
+            self.encryption = None
+            self._update_crypto_ui()
             self._set_program(None, None)
             self._apply_settings(DEFAULT_SETTINGS)
             self._refresh()
@@ -1210,7 +1505,7 @@ class ClickerApp:
             else:
                 where = ("", "", "")
             self.tree.insert("", "end", iid=str(i), tags=() if ev["enabled"] else ("disabled",), values=(
-                i + 1, "✓" if ev["enabled"] else "", STEP_TYPES[ev["type"]], ev["label"],
+                i + 1, "✓" if ev["enabled"] else "", "Passwort" if is_password(ev) else STEP_TYPES[ev["type"]], ev["label"],
                 *where, action_text(ev), delay_fmt.format(ev["delay"])))
         if select:
             iids = [str(i) for i in select if 0 <= i < len(self.events)]
@@ -1359,7 +1654,8 @@ class ClickerApp:
         elif name == "coords" and is_click:
             self.tree.selection_set(iid)
             self.toggle_relative_selected()
-        elif name in ("idx", "type") or (name in ("coords", "x", "y") and not is_click):
+        elif (name in ("idx", "type") or (name in ("coords", "x", "y") and not is_click)
+              or (name == "action" and is_password(self.events[idx]))):
             self.tree.selection_set(iid)
             self.edit_selected()
         else:
@@ -1661,6 +1957,10 @@ class ClickerApp:
         if not steps:
             self.set_status("Nichts abzuspielen - der Ablauf hat keine aktiven Schritte.")
             return
+        if any(is_password(ev) and ev["text"] is None for _, ev in steps) and not self.unlock():
+            self.set_status("Passwort-Schritte sind gesperrt - zuerst entsperren.")
+            return
+        steps = [(i, dict(self.events[i])) for i, _ in steps]   # with decrypted texts
         if any(ev["relative"] for _, ev in steps):
             if not self.program:
                 self.set_status("Einige Schritte sind relativ zu einem Programmfenster - bitte zuerst ein Programm wählen.")

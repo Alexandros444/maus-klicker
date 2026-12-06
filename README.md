@@ -31,6 +31,36 @@ python -m PyInstaller --onefile --windowed --name Maus-Klicker --hidden-import p
 Die fertige `dist\Maus-Klicker.exe` braucht kein installiertes Python. Sie
 speichert ihre `sequence.json` im selben Ordner wie die exe.
 
+> **Hinweis:** Virenscanner schlagen bei der selbst gebauten exe oft Alarm
+> (ein gepacktes Programm, das Maus und Tastatur überwacht und steuert, sieht
+> für sie verdächtig aus). Die Releases enthalten deshalb ab 1.4.0 nur noch
+> `clicker.py` – am zuverlässigsten ist der Start mit Python.
+
+## Passwörter (verschlüsselt)
+
+Ein Text-Schritt kann im Bearbeiten-Dialog als **Ist Passwort** markiert
+werden. Dann wird der Text verdeckt angezeigt (`••••••••`, im Dialog mit
+*Anzeigen* sichtbar) und in der JSON-Datei **nur verschlüsselt** gespeichert.
+
+- **Verschlüsselungspasswort festlegen:** Beim ersten Passwort-Schritt eines
+  Ablaufs fragt der Klicker nach einem Verschlüsselungspasswort (zweimal
+  eingeben). Es wird nirgends gespeichert – merke es dir gut, ohne es lassen
+  sich die Passwort-Schritte nicht wiederherstellen.
+- **Entsperren:** Beim Start (und beim Öffnen einer Datei) wird das
+  Verschlüsselungspasswort einmal abgefragt. Die entschlüsselten Passwörter
+  liegen danach nur im Arbeitsspeicher. Bei *Abbrechen* bleibt der Ablauf
+  gesperrt (`🔒 gesperrt` in der Liste): Er lässt sich bearbeiten, aber
+  Passwort-Schritte werden erst nach **🔒 Entsperren...** abgespielt.
+- **Passwort ändern:** **🔑 Passwort ändern...** oben neben *Speichern unter*
+  verschlüsselt alle Passwort-Schritte mit einem neuen Passwort.
+- **Verfahren:** Schlüssel per PBKDF2-SHA256 (600 000 Runden, zufälliges Salt)
+  aus dem Verschlüsselungspasswort, Verschlüsselung mit Fernet (AES + HMAC)
+  aus dem Paket `cryptography`. In der Datei stehen nur Salt, Rundenzahl, ein
+  verschlüsselter Prüfwert und die verschlüsselten Texte.
+- Tipp: Passwörter besser mit **+ Text...** eintragen statt aufnehmen. Bei der
+  Aufnahme landet getippter Text zuerst als normaler Text-Schritt im Ablauf,
+  bis du ihn als Passwort markierst.
+
 ## Programmfenster verfolgen
 
 Klicke auf **🎯 Programm wählen** und dann auf das Programm, das gesteuert
@@ -161,6 +191,12 @@ die Felder in der Datei, die für seinen Typ wichtig sind:
     "title": "Unbenannt - Editor",
     "class": "Notepad"
   },
+  "encryption": {
+    "kdf": "pbkdf2_sha256",
+    "iterations": 600000,
+    "salt": "...",
+    "check": "gAAAAABn..."
+  },
   "events": [
     {
       "label": "Ins Textfeld klicken",
@@ -181,6 +217,14 @@ die Felder in der Datei, die für seinen Typ wichtig sind:
       "enabled": true
     },
     {
+      "label": "Anmelden",
+      "type": "text",
+      "password": true,
+      "text_enc": "gAAAAABn...",
+      "delay": 0.5,
+      "enabled": true
+    },
+    {
       "label": "Speichern",
       "type": "key",
       "keys": "ctrl+s",
@@ -197,6 +241,8 @@ die Felder in der Datei, die für seinen Typ wichtig sind:
 - `"relative": false`: `x`/`y` sind absolute Bildschirmpixel.
 - `"relative": true`: `x`/`y` sind der Abstand zur Ecke des Fensterinhalts, in
   Pixeln bei 100 % Skalierung (bei 150 % sind 100 also 150 echte Pixel).
+- `"password": true`: Der Text steht nur verschlüsselt in `text_enc`. Den
+  Block `encryption` gibt es nur, wenn der Ablauf Passwort-Schritte hat.
 - `keys` verwendet die englischen Tastennamen von pynput (`ctrl`, `shift`,
   `alt`, `cmd` = Win, `enter`, `page_up`, `f5`, ...), verbunden mit `+`.
 - `"program": null` bedeutet, dass kein Programm gewählt ist. Ältere Dateien
